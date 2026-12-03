@@ -411,3 +411,10 @@ def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):
     assert summary["upstream_loader"] == "pecopt:gc_lora:v1" and summary["adapter_sha256"] == "ab12"
     with pytest.raises(SystemExit, match="different upstream loaders"):
         log_results.load_folders([tmp_path / "a", tmp_path / "b"])
+    # a folder from slsb < 0.5.1 (no loader recorded) merges with a 0.5.1 stock one
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "results_x.json").write_text(
+        json.dumps({"upstream": "m", "results": [{"name": "t_old", "seed": 0, "status": "ok", "metrics": {}}]})
+    )
+    summary, by_task = log_results.load_folders([tmp_path / "old", tmp_path / "a"])
+    assert summary["upstream_loader"] == "stock" and set(by_task) == {"t_old", "t_a"}

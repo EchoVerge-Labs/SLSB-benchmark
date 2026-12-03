@@ -54,7 +54,8 @@ def load_folders(folders):
             sys.exit(f"ERROR: no results_*.json in {folder}")
         for path in paths:
             data = json.loads(path.read_text())
-            loaders[str(path)] = (data.get("upstream_loader"), data.get("adapter_sha256"))
+            # slsb < 0.5.1 records no loader, and could only load stock weights
+            loaders[str(path)] = (data.get("upstream_loader") or "stock", data.get("adapter_sha256"))
             summary.update({k: v for k, v in data.items() if k != "results"})
             tasks = defaultdict(list)
             for entry in data["results"]:
