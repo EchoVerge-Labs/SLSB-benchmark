@@ -367,3 +367,47 @@ def test_carry_over_never_copies_a_task_the_protocol_changed():
     assert previous == "v0.3" and changed == {"sid"}
     previous, changed = log_results.CARRY_OVER["v0.5"]
     assert previous == "v0.4" and changed == {"ic_banking_sinhala", "ic_banking_tamil", "ic_health_tamil"}
+
+
+def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
+    import transformers
+
+    from slsb.upstream.pecopt import WAVLM_PATCH_ID, check_record
+
+    class WavLMModel:  # check_record only reads the backbone's class name
+        pass
+
+    good = {
+        "format_version": 1,
+        "method": "gc_lora",
+        "encoder_class": "WavLMModel",
+        "patch": WAVLM_PATCH_ID,
+        "transformers": transformers.__version__,
+    }
+    check_record(good, WavLMModel())
+    for change, words in (
+        ({"format_version": 2}, "format_version"),
+        ({"method": "lora"}, "method"),
+        ({"patch": "other"}, "patch"),
+        ({"transformers": "4.57.1"}, "transformers"),
+        ({"encoder_class": "Wav2Vec2Model"}, "encoder_class"),
+    ):
+        try:
+            check_record({**good, **change}, WavLMModel())
+            raise AssertionError(f"accepted {change}")
+        except ValueError as e:
+            assert words in str(e)
+
+
+def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):
+    log_results = _load_log_results()
+    for name, loader, sha in (("a", "stock", None), ("b", "pecopt:gc_lora:v1", "ab12")):
+        (tmp_path / name).mkdir()
+        entries = [{"name": f"t_{name}", "seed": 0, "status": "ok", "metrics": {"wer": 0.5}}]
+        (tmp_path / name / "results_x.json").write_text(
+            json.dumps({"upstream": "m", "upstream_loader": loader, "adapter_sha256": sha, "results": entries})
+        )
+    summary, _ = log_results.load_folders([tmp_path / "b"])
+    assert summary["upstream_loader"] == "pecopt:gc_lora:v1" and summary["adapter_sha256"] == "ab12"
+    with pytest.raises(SystemExit, match="different upstream loaders"):
+        log_results.load_folders([tmp_path / "a", tmp_path / "b"])

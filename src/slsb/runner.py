@@ -89,6 +89,8 @@ def run_benchmark(upstream_name: str, families: list[str], data_dir: Path, seeds
 
     upstream = load_upstream(upstream_name, device, layer_norm=params.get("upstream", {}).get("layer_norm", False))
     upstream_layer_norm = upstream.layer_norm
+    # what was benchmarked: "stock" weights, or a PE-CoPT checkpoint's backbone + adapters
+    upstream_loader, adapter_sha256 = upstream.upstream_loader, upstream.adapter_sha256
     print(f"per-layer layer norm: {upstream_layer_norm}")
     results = []
     feature_root = out_dir / ".features"
@@ -147,4 +149,5 @@ def run_benchmark(upstream_name: str, families: list[str], data_dir: Path, seeds
     return {"upstream": upstream_name, "families": families, "seeds": seeds,
             "protocol": PROTOCOL, "slsb_version": __version__,
             "slsb_commit": mlflow_logger.get_git_commit(SLSB_SOURCE),
-            "layer_norm": upstream_layer_norm, "params": params, "results": results}
+            "layer_norm": upstream_layer_norm, "upstream_loader": upstream_loader,
+            "adapter_sha256": adapter_sha256, "params": params, "results": results}

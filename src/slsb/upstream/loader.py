@@ -11,6 +11,8 @@ directly (e.g. "facebook/wav2vec2-xls-r-300m").
 import torch
 from transformers import AutoFeatureExtractor, AutoModel
 
+from slsb.upstream.pecopt import attach_adapters, is_pecopt_checkpoint
+
 # Short aliases for the upstreams this benchmark has been validated against.
 # Any other HF repo id also works -- these are just convenient shorthands.
 UPSTREAM_ALIASES = {
@@ -32,7 +34,15 @@ class Upstream:
         # wav2vec2-large-lv60's top 3 layers are ~100x the rest.
         self.layer_norm = layer_norm
 
-        self.model = AutoModel.from_pretrained(repo).to(device).eval()
+        model = AutoModel.from_pretrained(repo)
+        # A PE-CoPT checkpoint's backbone is the base model's weights; its adapters sit next to
+        # it (pecopt.json). Without them this would benchmark the base model.
+        self.upstream_loader, self.adapter_sha256 = "stock", None
+        if is_pecopt_checkpoint(repo):
+            record = attach_adapters(model, repo)
+            self.upstream_loader, self.adapter_sha256 = record["upstream_loader"], record["adapter_sha256"]
+            print(f"Loaded PE-CoPT adapters ({self.upstream_loader}, sha256 {self.adapter_sha256[:12]})")
+        self.model = model.to(device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
         self.feature_extractor = AutoFeatureExtractor.from_pretrained(repo)

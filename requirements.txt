@@ -8,7 +8,7 @@
 # on this hardware).
 torch
 torchaudio
-transformers
+transformers>=5.17,<5.18
 
 # s3prl is in maintenance mode but remains the de facto standard for
 # SUPERB-style benchmarking; pinned rather than left floating.
