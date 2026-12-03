@@ -19,7 +19,9 @@ comparable.
   LoRA-Output control (`"conv": false` in `pecopt.json`: no gated convolution).
 - The run summary JSON records `upstream_loader` (`stock` or `pecopt:gc_lora:v1`) and
   `adapter_sha256`; `scripts/log_results.py` logs both as MLflow params and refuses to merge
-  result folders produced by different loaders or adapter files.
+  result folders produced by different loaders or adapter files. A folder from v0.5.0 or
+  earlier (no loader recorded) counts as `stock`, so it still merges with a v0.5.1 re-run of
+  the same model.
 - transformers is pinned to 5.17.x, the version the attention patch copies.
 
 ## v0.5.0 · 2026-10-08
