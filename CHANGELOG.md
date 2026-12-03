@@ -3,6 +3,24 @@
 Scores are only comparable within one protocol version. Every result records `protocol`
 and `slsb_version`.
 
+## v0.5.1 · 2026-12-03
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0 and v0.5.1 scores are
+comparable.
+
+- **PE-CoPT checkpoints load with their adapters.** A checkpoint from
+  Model-Training-Pipeline's parameter-efficient continued pretraining keeps the base
+  encoder's weights unchanged and stores small adapters beside them (`gc_lora.safetensors`,
+  described by `pecopt.json`). Earlier versions loaded only the backbone and so scored the
+  base model. The loader now re-attaches the adapters after `from_pretrained` and before
+  freezing. It refuses an unknown format, method, attention patch or transformers version,
+  an adapter file whose sha256 differs from `pecopt.json`, and an unexpected set of
+  tensors. GC-LoRA on WavLM is supported (`src/slsb/upstream/pecopt.py`).
+- The run summary JSON records `upstream_loader` (`stock` or `pecopt:gc_lora:v1`) and
+  `adapter_sha256`; `scripts/log_results.py` logs both as MLflow params and refuses to merge
+  result folders produced by different loaders or adapter files.
+- transformers is pinned to 5.17.x, the version the attention patch copies.
+
 ## v0.5.0 · 2026-10-08
 
 **Only the three intent classification tasks changed.** Every other task's split, code and
