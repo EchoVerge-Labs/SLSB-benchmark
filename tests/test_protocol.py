@@ -385,12 +385,15 @@ def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
         "transformers": transformers.__version__,
     }
     check_record(good, WavLMModel())
+    check_record({**good, "stem": True, "stem_patch": "wavlm-cnn-conv-weight-lora-v1"}, WavLMModel())
     for change, words in (
         ({"format_version": 2}, "format_version"),
         ({"method": "lora"}, "method"),
         ({"patch": "other"}, "patch"),
         ({"transformers": "4.57.1"}, "transformers"),
         ({"encoder_class": "Wav2Vec2Model"}, "encoder_class"),
+        ({"stem": True}, "stem_patch"),
+        ({"stem": True, "stem_patch": "other"}, "stem_patch"),
     ):
         try:
             check_record({**good, **change}, WavLMModel())

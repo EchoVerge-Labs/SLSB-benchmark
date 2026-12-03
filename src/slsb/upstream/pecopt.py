@@ -22,6 +22,10 @@ on the input z (B, T, D) of each attention output projection,
 with padded frames zeroed before the convolutions, the norm's statistics over valid frames
 only (fp32), and the output zeroed at padded frames. A record with "conv": false (the
 LoRA-Output control) has no convolution: out = W_o z + b + (alpha / r) * B A z.
+
+A record with "stem": true also has plain LoRA on every conv of the CNN feature encoder
+(the official recipes' conv-stem LoRA): each conv runs with W + (alpha / r) * (B A).view(W.shape).
+Records without "stem" have none.
 """
 
 import functools
@@ -39,6 +43,7 @@ ADAPTER_ATTR = "gc_lora"
 # The formats and patches this loader knows. Anything else is refused, not guessed at.
 KNOWN_FORMATS = {1}
 WAVLM_PATCH_ID = "wavlm-mha-identity-out-proj-v1"
+WAVLM_STEM_PATCH_ID = "wavlm-cnn-conv-weight-lora-v1"
 
 
 def is_pecopt_checkpoint(path) -> bool:
@@ -165,6 +170,26 @@ def _wavlm_self_attention_with_gc_lora(self, hidden_states, attention_mask, gate
     return attn_output, attn_weights
 
 
+class StemLoRAConv(nn.Module):
+    """Plain LoRA on a frozen Conv1d's weight (the pipeline's StemLoRAConv, same names):
+    the conv runs with W + scaling * (B A).view(W.shape)."""
+
+    def __init__(self, conv, rank, alpha):
+        super().__init__()
+        out_dim, in_per_group, kernel = conv.weight.shape
+        self.weight_shape = tuple(conv.weight.shape)
+        self.scaling = alpha / rank
+        self.lora_A = nn.Parameter(conv.weight.new_zeros(rank, in_per_group * kernel))
+        self.lora_B = nn.Parameter(conv.weight.new_zeros(out_dim, rank))  # overwritten on load
+
+    def delta(self):
+        return (self.lora_B @ self.lora_A).view(self.weight_shape) * self.scaling
+
+
+def _conv_with_stem_lora(self, hidden_states):
+    return self._conv_forward(hidden_states, self.weight + getattr(self, ADAPTER_ATTR).delta(), self.bias)
+
+
 def _major_minor(version: str) -> str:
     return ".".join(str(version).split(".")[:2])
 
@@ -182,6 +207,8 @@ def check_record(record: dict, model) -> None:
         problems.append(f"encoder_class {record.get('encoder_class')!r}, but the backbone is {type(model).__name__}")
     if record.get("patch") != WAVLM_PATCH_ID:
         problems.append(f"patch {record.get('patch')!r} (known: {WAVLM_PATCH_ID!r})")
+    if record.get("stem", False) and record.get("stem_patch") != WAVLM_STEM_PATCH_ID:
+        problems.append(f"stem_patch {record.get('stem_patch')!r} (known: {WAVLM_STEM_PATCH_ID!r})")
     if _major_minor(record.get("transformers", "")) != _major_minor(transformers.__version__):
         problems.append(
             f"trained with transformers {record.get('transformers')}, running {transformers.__version__} "
@@ -229,6 +256,15 @@ def attach_adapters(model, ckpt_dir) -> dict:
             layers += 1
     if layers != record.get("layers", layers):
         raise ValueError(f"{PECOPT_FILE} records {record['layers']} adapted layers, the backbone has {layers}")
+    if record.get("stem", False):  # records before the stem switch have none
+        for conv_layer in model.feature_extractor.conv_layers:
+            conv = conv_layer.conv
+            stem = StemLoRAConv(conv, rank=record["rank"], alpha=record["alpha"])
+            setattr(conv, ADAPTER_ATTR, stem.to(device=conv.weight.device, dtype=conv.weight.dtype))
+            conv.forward = types.MethodType(_conv_with_stem_lora, conv)
+        stems = len(model.feature_extractor.conv_layers)
+        if stems != record.get("stem_layers", stems):
+            raise ValueError(f"{PECOPT_FILE} records {record['stem_layers']} stem convs, the backbone has {stems}")
 
     tensors = load_file(path)
     expected = {k for k in model.state_dict() if f".{ADAPTER_ATTR}." in k}
@@ -238,7 +274,9 @@ def attach_adapters(model, ckpt_dir) -> dict:
             f"unexpected {sorted(tensors.keys() - expected)[:3]}"
         )
     model.load_state_dict(tensors, strict=False)
-    b_max = max(p.abs().max().item() for n, p in model.named_parameters() if n.endswith("lora_B.weight"))
+    b_max = max(
+        p.abs().max().item() for n, p in model.named_parameters() if n.endswith(("lora_B.weight", "lora_B"))
+    )
     if b_max != record["lora_b_abs_max"]:  # tripwire: what is in the model is what was saved
         raise RuntimeError(f"adapters after loading {path} differ from the saved ones")
     return {
