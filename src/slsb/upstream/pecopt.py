@@ -1,0 +1,241 @@
+"""Parameter-efficient continued-pretraining (PE-CoPT) adapters on a frozen upstream.
+
+A PE-CoPT checkpoint from Model-Training-Pipeline holds the base encoder's weights unchanged
+(they load with plain from_pretrained) plus small adapter branches next to them:
+
+    <ckpt>/model.safetensors, config.json, ...   the backbone, bit-identical to the base
+    <ckpt>/gc_lora.safetensors                    the adapters
+    <ckpt>/pecopt.json                            what they are (method, rank, ..., sha256)
+
+Loading only the backbone would benchmark the base model, so the loader calls
+attach_adapters() after from_pretrained: it rebuilds the branches from pecopt.json, checks
+it knows the format, the patch and the transformers version they were trained with, checks
+the file's sha256 and that exactly the expected tensors are there, then loads them.
+
+GC-LoRA (gated convolutional LoRA, arXiv 2606.10464) is vendored from the pipeline's
+src/pipeline/pecopt/gc_lora.py and must compute exactly what it computes: a parallel branch
+on the input z (B, T, D) of each attention output projection,
+
+    out = W_o z + b + (alpha / r) * B (h + Dropout(PW2(SiLU(Norm(DW_k(GLU(PW1(h))))))))
+    h = A z,
+
+with padded frames zeroed before the convolutions, the norm's statistics over valid frames
+only (fp32), and the output zeroed at padded frames.
+"""
+
+import functools
+import hashlib
+import json
+import types
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+PECOPT_FILE = "pecopt.json"
+ADAPTER_ATTR = "gc_lora"
+# The formats and patches this loader knows. Anything else is refused, not guessed at.
+KNOWN_FORMATS = {1}
+WAVLM_PATCH_ID = "wavlm-mha-identity-out-proj-v1"
+
+
+def is_pecopt_checkpoint(path) -> bool:
+    return (Path(path) / PECOPT_FILE).is_file()
+
+
+def read_record(path) -> dict:
+    return json.loads((Path(path) / PECOPT_FILE).read_text())
+
+
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class GCLoRAModule(nn.Module):
+    """The GC-LoRA branch for one D -> D projection (same layer names and forward as the
+    pipeline's, so its saved tensors load by name). forward(z, mask) -> (B, T, D)."""
+
+    def __init__(self, in_dim, rank, alpha, kernel_size, dropout, norm):
+        super().__init__()
+        if kernel_size % 2 == 0:
+            raise ValueError(f"kernel_size must be odd, got {kernel_size}")
+        if norm not in ("masked_gn", "ln"):
+            raise ValueError(f"unknown GC-LoRA norm {norm!r}")
+        self.rank, self.norm_kind = rank, norm
+        self.scaling = alpha / rank
+        self.lora_A = nn.Linear(in_dim, rank, bias=False)
+        self.pointwise_conv1 = nn.Conv1d(rank, 2 * rank, kernel_size=1, bias=False)
+        self.glu = nn.GLU(dim=1)
+        self.depthwise_conv = nn.Conv1d(
+            rank, rank, kernel_size, stride=1, padding=kernel_size // 2, groups=rank, bias=False
+        )
+        self.norm = nn.GroupNorm(1, rank) if norm == "masked_gn" else nn.LayerNorm(rank)
+        self.act = nn.SiLU()
+        self.pointwise_conv2 = nn.Conv1d(rank, rank, kernel_size=1, bias=False)
+        self.dropout = nn.Dropout(dropout)
+        self.lora_B = nn.Linear(rank, in_dim, bias=False)
+        nn.init.zeros_(self.lora_B.weight)  # every weight is overwritten by the checkpoint
+
+    def _masked_group_norm(self, h, valid):
+        x = h.float()
+        if valid is None:
+            mean = x.mean(dim=(1, 2), keepdim=True)
+            var = x.var(dim=(1, 2), unbiased=False, keepdim=True)
+        else:
+            m = valid[:, None, :].to(x.dtype)
+            n = (m.sum(dim=(1, 2), keepdim=True) * x.shape[1]).clamp_min(1.0)
+            mean = (x * m).sum(dim=(1, 2), keepdim=True) / n
+            var = (((x - mean) * m) ** 2).sum(dim=(1, 2), keepdim=True) / n
+        x = (x - mean) * torch.rsqrt(var + self.norm.eps)
+        x = x * self.norm.weight.float()[None, :, None] + self.norm.bias.float()[None, :, None]
+        return x.to(h.dtype)
+
+    def forward(self, z, mask=None):
+        valid = None if mask is None else mask.to(torch.bool)
+        h = self.lora_A(z)
+        if valid is not None:
+            h = h * valid[..., None].to(h.dtype)
+        h = h.transpose(1, 2)
+        residual = h
+        c = self.depthwise_conv(self.glu(self.pointwise_conv1(h)))
+        if self.norm_kind == "masked_gn":
+            c = self._masked_group_norm(c, valid)
+        else:
+            c = self.norm(c.transpose(1, 2)).transpose(1, 2)
+        c = self.dropout(self.pointwise_conv2(self.act(c)))
+        out = self.lora_B((residual + c).transpose(1, 2)) * self.scaling
+        if valid is not None:
+            out = out * valid[..., None].to(out.dtype)
+        return out
+
+
+@functools.cache
+def _identity(dim, device, dtype):
+    return torch.eye(dim, device=device, dtype=dtype), torch.zeros(dim, device=device, dtype=dtype)
+
+
+def _wavlm_self_attention_with_gc_lora(self, hidden_states, attention_mask, gated_position_bias):
+    """WavLMAttention.torch_multi_head_self_attention (transformers 5.17.0) with the
+    out-projection taken out of F.multi_head_attention_forward (it gets an identity), so
+    the per-frame context z exists: returns out_proj(z) + gc_lora(z, frame mask)."""
+    query = key = value = hidden_states.transpose(0, 1)
+    key_padding_mask = attention_mask.ne(1) if attention_mask is not None else None
+    eye, zero = _identity(self.embed_dim, self.out_proj.weight.device, self.out_proj.weight.dtype)
+    context, attn_weights = F.multi_head_attention_forward(
+        query,
+        key,
+        value,
+        self.embed_dim,
+        self.num_heads,
+        torch.empty([0]),
+        torch.cat((self.q_proj.bias, self.k_proj.bias, self.v_proj.bias)),
+        None,
+        None,
+        False,
+        self.dropout,
+        eye,
+        zero,
+        self.training,
+        key_padding_mask,
+        need_weights=True,
+        attn_mask=gated_position_bias,
+        use_separate_proj_weight=True,
+        q_proj_weight=self.q_proj.weight,
+        k_proj_weight=self.k_proj.weight,
+        v_proj_weight=self.v_proj.weight,
+    )
+    context = context.transpose(0, 1)
+    valid = None if key_padding_mask is None else ~key_padding_mask
+    attn_output = self.out_proj(context) + getattr(self, ADAPTER_ATTR)(context, valid)
+    if attn_weights is not None:
+        attn_weights = attn_weights[:, None].broadcast_to(
+            attn_weights.shape[:1] + (self.num_heads,) + attn_weights.shape[1:]
+        )
+    return attn_output, attn_weights
+
+
+def _major_minor(version: str) -> str:
+    return ".".join(str(version).split(".")[:2])
+
+
+def check_record(record: dict, model) -> None:
+    """Refuse a pecopt.json this loader cannot reproduce exactly."""
+    import transformers
+
+    problems = []
+    if record.get("format_version") not in KNOWN_FORMATS:
+        problems.append(f"format_version {record.get('format_version')!r} (known: {sorted(KNOWN_FORMATS)})")
+    if record.get("method") != "gc_lora":
+        problems.append(f"method {record.get('method')!r} (known: 'gc_lora')")
+    if record.get("encoder_class") != type(model).__name__:
+        problems.append(f"encoder_class {record.get('encoder_class')!r}, but the backbone is {type(model).__name__}")
+    if record.get("patch") != WAVLM_PATCH_ID:
+        problems.append(f"patch {record.get('patch')!r} (known: {WAVLM_PATCH_ID!r})")
+    if _major_minor(record.get("transformers", "")) != _major_minor(transformers.__version__):
+        problems.append(
+            f"trained with transformers {record.get('transformers')}, running {transformers.__version__} "
+            "(the attention patch copies one version's code)"
+        )
+    if problems:
+        raise ValueError("cannot load the PE-CoPT adapters: " + "; ".join(problems))
+
+
+def attach_adapters(model, ckpt_dir) -> dict:
+    """Rebuild a PE-CoPT checkpoint's adapters inside `model` (the backbone loaded from
+    ckpt_dir with from_pretrained) and load their weights. Returns the record, with
+    `upstream_loader` ("pecopt:gc_lora:v<format>") and `adapter_sha256` added."""
+    from safetensors.torch import load_file
+    from transformers.models.wavlm.modeling_wavlm import WavLMAttention, WavLMModel
+
+    ckpt_dir = Path(ckpt_dir)
+    record = read_record(ckpt_dir)
+    check_record(record, model)
+    if not isinstance(model, WavLMModel):  # encoder_class matched, so this is a renamed class
+        raise TypeError(f"GC-LoRA adapters load into WavLMModel only, not {type(model).__name__}")
+
+    path = ckpt_dir / record["adapter_file"]
+    sha = file_sha256(path)
+    if sha != record["sha256"]:
+        raise ValueError(f"{path} is not the adapter file {PECOPT_FILE} records (sha256)")
+
+    weight = next(model.parameters())
+    layers = 0
+    for attention in model.modules():
+        if isinstance(attention, WavLMAttention):
+            branch = GCLoRAModule(
+                attention.embed_dim,
+                rank=record["rank"],
+                alpha=record["alpha"],
+                kernel_size=record["kernel_size"],
+                dropout=record["dropout"],
+                norm=record["norm"],
+            ).to(device=weight.device, dtype=weight.dtype)
+            setattr(attention, ADAPTER_ATTR, branch)
+            attention.torch_multi_head_self_attention = types.MethodType(
+                _wavlm_self_attention_with_gc_lora, attention
+            )
+            layers += 1
+    if layers != record.get("layers", layers):
+        raise ValueError(f"{PECOPT_FILE} records {record['layers']} adapted layers, the backbone has {layers}")
+
+    tensors = load_file(path)
+    expected = {k for k in model.state_dict() if f".{ADAPTER_ATTR}." in k}
+    if tensors.keys() != expected:
+        raise ValueError(
+            f"{path} holds other adapters than this backbone: missing {sorted(expected - tensors.keys())[:3]}, "
+            f"unexpected {sorted(tensors.keys() - expected)[:3]}"
+        )
+    model.load_state_dict(tensors, strict=False)
+    b_max = max(p.abs().max().item() for n, p in model.named_parameters() if n.endswith("lora_B.weight"))
+    if b_max != record["lora_b_abs_max"]:  # tripwire: what is in the model is what was saved
+        raise RuntimeError(f"adapters after loading {path} differ from the saved ones")
+    return {
+        **record,
+        "upstream_loader": f"pecopt:{record['method']}:v{record['format_version']}",
+        "adapter_sha256": sha,
+    }
