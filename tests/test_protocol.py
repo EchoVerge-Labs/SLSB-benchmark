@@ -367,3 +367,33 @@ def test_carry_over_never_copies_a_task_the_protocol_changed():
     assert previous == "v0.3" and changed == {"sid"}
     previous, changed = log_results.CARRY_OVER["v0.5"]
     assert previous == "v0.4" and changed == {"ic_banking_sinhala", "ic_banking_tamil", "ic_health_tamil"}
+
+
+def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
+    import transformers
+
+    from slsb.upstream.pecopt import WAVLM_PATCH_ID, check_record
+
+    class WavLMModel:  # check_record only reads the backbone's class name
+        pass
+
+    good = {
+        "format_version": 1,
+        "method": "gc_lora",
+        "encoder_class": "WavLMModel",
+        "patch": WAVLM_PATCH_ID,
+        "transformers": transformers.__version__,
+    }
+    check_record(good, WavLMModel())
+    for change, words in (
+        ({"format_version": 2}, "format_version"),
+        ({"method": "lora"}, "method"),
+        ({"patch": "other"}, "patch"),
+        ({"transformers": "4.57.1"}, "transformers"),
+        ({"encoder_class": "Wav2Vec2Model"}, "encoder_class"),
+    ):
+        try:
+            check_record({**good, **change}, WavLMModel())
+            raise AssertionError(f"accepted {change}")
+        except ValueError as e:
+            assert words in str(e)
