@@ -20,7 +20,8 @@ on the input z (B, T, D) of each attention output projection,
     h = A z,
 
 with padded frames zeroed before the convolutions, the norm's statistics over valid frames
-only (fp32), and the output zeroed at padded frames.
+only (fp32), and the output zeroed at padded frames. A record with "conv": false (the
+LoRA-Output control) has no convolution: out = W_o z + b + (alpha / r) * B A z.
 """
 
 import functools
@@ -60,15 +61,19 @@ class GCLoRAModule(nn.Module):
     """The GC-LoRA branch for one D -> D projection (same layer names and forward as the
     pipeline's, so its saved tensors load by name). forward(z, mask) -> (B, T, D)."""
 
-    def __init__(self, in_dim, rank, alpha, kernel_size, dropout, norm):
+    def __init__(self, in_dim, rank, alpha, kernel_size, dropout, norm, conv=True):
         super().__init__()
         if kernel_size % 2 == 0:
             raise ValueError(f"kernel_size must be odd, got {kernel_size}")
         if norm not in ("masked_gn", "ln"):
             raise ValueError(f"unknown GC-LoRA norm {norm!r}")
-        self.rank, self.norm_kind = rank, norm
+        self.rank, self.norm_kind, self.conv = rank, norm, conv
         self.scaling = alpha / rank
         self.lora_A = nn.Linear(in_dim, rank, bias=False)
+        self.lora_B = nn.Linear(rank, in_dim, bias=False)
+        nn.init.zeros_(self.lora_B.weight)  # every weight is overwritten by the checkpoint
+        if not conv:
+            return
         self.pointwise_conv1 = nn.Conv1d(rank, 2 * rank, kernel_size=1, bias=False)
         self.glu = nn.GLU(dim=1)
         self.depthwise_conv = nn.Conv1d(
@@ -78,8 +83,6 @@ class GCLoRAModule(nn.Module):
         self.act = nn.SiLU()
         self.pointwise_conv2 = nn.Conv1d(rank, rank, kernel_size=1, bias=False)
         self.dropout = nn.Dropout(dropout)
-        self.lora_B = nn.Linear(rank, in_dim, bias=False)
-        nn.init.zeros_(self.lora_B.weight)  # every weight is overwritten by the checkpoint
 
     def _masked_group_norm(self, h, valid):
         x = h.float()
@@ -100,6 +103,9 @@ class GCLoRAModule(nn.Module):
         h = self.lora_A(z)
         if valid is not None:
             h = h * valid[..., None].to(h.dtype)
+        if not self.conv:
+            out = self.lora_B(h) * self.scaling
+            return out if valid is None else out * valid[..., None].to(out.dtype)
         h = h.transpose(1, 2)
         residual = h
         c = self.depthwise_conv(self.glu(self.pointwise_conv1(h)))
@@ -214,6 +220,7 @@ def attach_adapters(model, ckpt_dir) -> dict:
                 kernel_size=record["kernel_size"],
                 dropout=record["dropout"],
                 norm=record["norm"],
+                conv=record.get("conv", True),  # records before the switch have a convolution
             ).to(device=weight.device, dtype=weight.dtype)
             setattr(attention, ADAPTER_ATTR, branch)
             attention.torch_multi_head_self_attention = types.MethodType(

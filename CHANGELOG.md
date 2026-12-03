@@ -15,7 +15,8 @@ comparable.
   base model. The loader now re-attaches the adapters after `from_pretrained` and before
   freezing. It refuses an unknown format, method, attention patch or transformers version,
   an adapter file whose sha256 differs from `pecopt.json`, and an unexpected set of
-  tensors. GC-LoRA on WavLM is supported (`src/slsb/upstream/pecopt.py`).
+  tensors. GC-LoRA on WavLM is supported (`src/slsb/upstream/pecopt.py`), including the
+  LoRA-Output control (`"conv": false` in `pecopt.json`: no gated convolution).
 - The run summary JSON records `upstream_loader` (`stock` or `pecopt:gc_lora:v1`) and
   `adapter_sha256`; `scripts/log_results.py` logs both as MLflow params and refuses to merge
   result folders produced by different loaders or adapter files.
