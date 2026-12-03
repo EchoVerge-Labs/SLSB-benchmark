@@ -47,18 +47,22 @@ CARRY_OVER = {
 
 def load_folders(folders):
     """Merge the results JSONs of one or more run folders; later folders win per task."""
-    summary, by_task = {}, {}
+    summary, by_task, loaders = {}, {}, {}
     for folder in folders:
         paths = sorted(Path(folder).glob("results_*.json"))
         if not paths:
             sys.exit(f"ERROR: no results_*.json in {folder}")
         for path in paths:
             data = json.loads(path.read_text())
+            loaders[str(path)] = (data.get("upstream_loader"), data.get("adapter_sha256"))
             summary.update({k: v for k, v in data.items() if k != "results"})
             tasks = defaultdict(list)
             for entry in data["results"]:
                 tasks[entry["name"]].append(entry)
             by_task.update(tasks)
+    if len(set(loaders.values())) > 1:  # one model's scores must come from one set of weights
+        sys.exit("ERROR: these results were produced by different upstream loaders or adapter files: "
+                 + "; ".join(f"{p}: {v}" for p, v in loaders.items()))
     return summary, by_task
 
 
@@ -185,7 +189,10 @@ def main():
         "tasks": ",".join(sorted(set(by_task) | set(carried.get("tasks", [])))),
         "layer_norm": layer_norm_of(summary, args.folders),
         "do_normalize": do_normalize_of(summary.get("upstream", "")) or "model default",
+        "upstream_loader": summary.get("upstream_loader") or "unrecorded (slsb < 0.5.1)",
     }
+    if summary.get("adapter_sha256"):
+        params["adapter_sha256"] = summary["adapter_sha256"]
     if carried:
         params["carried_over"] = f"slsb-{CARRY_OVER[protocol][0]} run {carried['run_id']}: {','.join(carried['tasks'])}"
     tags = {"kind": args.kind, "family": args.family, "protocol": protocol, "slsb.model": args.name}

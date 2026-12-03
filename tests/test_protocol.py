@@ -397,3 +397,17 @@ def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
             raise AssertionError(f"accepted {change}")
         except ValueError as e:
             assert words in str(e)
+
+
+def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):
+    log_results = _load_log_results()
+    for name, loader, sha in (("a", "stock", None), ("b", "pecopt:gc_lora:v1", "ab12")):
+        (tmp_path / name).mkdir()
+        entries = [{"name": f"t_{name}", "seed": 0, "status": "ok", "metrics": {"wer": 0.5}}]
+        (tmp_path / name / "results_x.json").write_text(
+            json.dumps({"upstream": "m", "upstream_loader": loader, "adapter_sha256": sha, "results": entries})
+        )
+    summary, _ = log_results.load_folders([tmp_path / "b"])
+    assert summary["upstream_loader"] == "pecopt:gc_lora:v1" and summary["adapter_sha256"] == "ab12"
+    with pytest.raises(SystemExit, match="different upstream loaders"):
+        log_results.load_folders([tmp_path / "a", tmp_path / "b"])
