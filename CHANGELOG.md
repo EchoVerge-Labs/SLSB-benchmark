@@ -3,6 +3,32 @@
 Scores are only comparable within one protocol version. Every result records `protocol`
 and `slsb_version`.
 
+## v0.5.3 · 2026-12-09
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.3 scores are comparable.
+
+- **GC-LoRA checkpoints of XLS-R / wav2vec 2.0 load.** Model-Training-Pipeline now trains
+  GC-LoRA on wav2vec 2.0 encoders too (`"encoder_class": "Wav2Vec2Model"`, patch
+  `wav2vec2-out-proj-forward-hook-v1` in `pecopt.json`). The same branch sits on the input of
+  every attention output projection, attached with a forward hook on `out_proj` and a
+  pre-hook on the encoder that keeps the frame mask, as the pipeline attaches it; an
+  optional stem LoRA (`wav2vec2-cnn-conv-weight-lora-v1`) works as for WavLM. The same
+  format, patch, transformers, sha256, tensor-set and `lora_b_abs_max` checks apply.
+  v0.5.2 refuses such a checkpoint (unknown patch) rather than scoring it wrongly. WavLM
+  checkpoints load exactly as in v0.5.2.
+
+## v0.5.2 · 2026-12-04
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.2 scores are comparable.
+
+- **GC-LoRA checkpoints with a CNN stem LoRA load.** The official GC-LoRA recipes also put
+  plain LoRA on the model's conv stem, and Model-Training-Pipeline now does the same on
+  WavLM's CNN feature encoder (`"stem": true` in `pecopt.json`): each of the 7 convs runs
+  with W + (alpha/r)·(B A). The loader rebuilds these too, refuses an unknown `stem_patch`,
+  and includes them in the sha256, tensor-set and `lora_b_abs_max` checks. Records without
+  `"stem"` load as before. v0.5.1 refuses such a checkpoint (unexpected tensors) rather than
+  scoring it wrongly.
+
 ## v0.5.1 · 2026-12-03
 
 Tooling only; the protocol is unchanged (still v0.5), so v0.5.0 and v0.5.1 scores are

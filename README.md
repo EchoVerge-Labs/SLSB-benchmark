@@ -173,7 +173,7 @@ Scores from different protocol versions are not comparable.
 ### Installation
 
 ```bash
-pip install git+https://github.com/EchoVerge-Labs/SLSB-benchmark.git@v0.5.1
+pip install git+https://github.com/EchoVerge-Labs/SLSB-benchmark.git@v0.5.3
 # or, from a clone, with test and lint tools
 pip install -e ".[dev]"
 ```
@@ -321,7 +321,7 @@ and BibTeX from it.
              S. A. Talagala and Uthayasanker Thayasivam},
   title   = {{SLSB}: {Sinhala} \& {Lankan-Tamil} Speech Benchmark},
   url     = {https://github.com/EchoVerge-Labs/SLSB-benchmark},
-  version = {0.5.1},
+  version = {0.5.3},
   year    = {2026}
 }
 ```
