@@ -33,6 +33,11 @@ of F.multi_head_attention_forward. wav2vec 2.0 / XLS-R (encoder_class "Wav2Vec2M
 WAV2VEC2_PATCH_ID; vendored from src/pipeline/pecopt/gc_lora_wav2vec2.py): Wav2Vec2Attention
 calls out_proj as a module, so a forward hook on out_proj adds the branch, and a pre-hook on
 the encoder keeps the 2-D frame mask the branch needs.
+
+Residual adapters ("method": "residual_adapter", residual_adapter.safetensors; vendored from
+the pipeline's pecopt/residual_adapter.py) add h' = h + W_up(GELU(W_down(LN(h)))) to every
+layer's output, attention output or feed-forward output (the record's "placement"); with
+"cnn": true there is one more on the CNN feature encoder's output.
 """
 
 import functools
@@ -53,6 +58,9 @@ WAVLM_PATCH_ID = "wavlm-mha-identity-out-proj-v1"
 WAVLM_STEM_PATCH_ID = "wavlm-cnn-conv-weight-lora-v1"
 WAV2VEC2_PATCH_ID = "wav2vec2-out-proj-forward-hook-v1"
 WAV2VEC2_STEM_PATCH_ID = "wav2vec2-cnn-conv-weight-lora-v1"
+RESIDUAL_ADAPTER_PATCH_ID = "wavlm-residual-adapter-forward-v1"
+# method -> the patch it was trained with (WavLMModel)
+KNOWN_PATCHES = {"gc_lora": WAVLM_PATCH_ID, "residual_adapter": RESIDUAL_ADAPTER_PATCH_ID}
 
 
 def is_pecopt_checkpoint(path) -> bool:
@@ -199,6 +207,98 @@ def _conv_with_stem_lora(self, hidden_states):
     return self._conv_forward(hidden_states, self.weight + getattr(self, ADAPTER_ATTR).delta(), self.bias)
 
 
+class ResidualAdapter(nn.Module):
+    """Same layer names and forward as the pipeline's, so its saved tensors load by name."""
+
+    def __init__(self, hidden_size, bottleneck_dim):
+        super().__init__()
+        self.norm = nn.LayerNorm(hidden_size)
+        self.down = nn.Linear(hidden_size, bottleneck_dim)
+        self.up = nn.Linear(bottleneck_dim, hidden_size)
+
+    def forward(self, h):
+        return h + self.up(F.gelu(self.down(self.norm(h))))
+
+
+# Overrides of a module's forward, not forward hooks: output_hidden_states is recorded by hooks
+# on the layer modules, and the probes read those states, so they must include the adapter.
+def _layer_forward(self, *args, **kwargs):
+    hidden_states, position_bias = type(self).forward(self, *args, **kwargs)
+    return self.residual_adapter(hidden_states), position_bias
+
+
+def _attention_forward(self, *args, **kwargs):
+    hidden_states, weights, position_bias = type(self).forward(self, *args, **kwargs)
+    return self.residual_adapter(hidden_states), weights, position_bias
+
+
+def _ffn_forward(self, *args, **kwargs):
+    return self.residual_adapter(type(self).forward(self, *args, **kwargs))
+
+
+def _cnn_forward(self, *args, **kwargs):
+    features = type(self).forward(self, *args, **kwargs)  # (B, channels, T)
+    return self.residual_adapter(features.transpose(1, 2)).transpose(1, 2)
+
+
+# placement -> (the module inside a layer that is overridden, the override)
+PLACEMENTS = {
+    "after_layer": (None, _layer_forward),
+    "after_attention": ("attention", _attention_forward),
+    "after_ffn": ("feed_forward", _ffn_forward),
+}
+
+
+def _attach_residual_adapters(model, ckpt_dir: Path, record: dict) -> dict:
+    """attach_adapters for "method": "residual_adapter" (record already checked)."""
+    from safetensors.torch import load_file
+
+    placement = record.get("placement")
+    if placement not in PLACEMENTS or record.get("activation") != "gelu":
+        raise ValueError(
+            f"{PECOPT_FILE} records an unknown residual adapter: placement {placement!r}, "
+            f"activation {record.get('activation')!r}"
+        )
+    path = ckpt_dir / record["adapter_file"]
+    sha = file_sha256(path)
+    if sha != record["sha256"]:
+        raise ValueError(f"{path} is not the adapter file {PECOPT_FILE} records (sha256)")
+
+    layers = len(model.encoder.layers)
+    if layers != record.get("layers"):
+        raise ValueError(f"{PECOPT_FILE} records {record.get('layers')} adapted layers, the backbone has {layers}")
+    child, override = PLACEMENTS[placement]
+    weight = next(model.parameters())
+    for layer in model.encoder.layers:
+        module = layer if child is None else getattr(layer, child)
+        adapter = ResidualAdapter(model.config.hidden_size, record["bottleneck_dim"])
+        module.residual_adapter = adapter.to(device=weight.device, dtype=weight.dtype)
+        module.forward = types.MethodType(override, module)
+    if record.get("cnn", False):
+        cnn = model.feature_extractor
+        adapter = ResidualAdapter(model.config.conv_dim[-1], record["bottleneck_dim"])
+        cnn.residual_adapter = adapter.to(device=weight.device, dtype=weight.dtype)
+        cnn.forward = types.MethodType(_cnn_forward, cnn)
+
+    tensors = load_file(path)
+    expected = {k for k in model.state_dict() if ".residual_adapter." in k}
+    if tensors.keys() != expected:
+        raise ValueError(
+            f"{path} holds other adapters than this backbone: missing {sorted(expected - tensors.keys())[:3]}, "
+            f"unexpected {sorted(tensors.keys() - expected)[:3]}"
+        )
+    model.load_state_dict(tensors, strict=False)
+    # "lora_b_abs_max" is the record's name for the up-projections' largest weight
+    up_max = max(p.abs().max().item() for n, p in model.named_parameters() if ".residual_adapter.up." in n)
+    if up_max != record["lora_b_abs_max"]:  # tripwire: what is in the model is what was saved
+        raise RuntimeError(f"adapters after loading {path} differ from the saved ones")
+    return {
+        **record,
+        "upstream_loader": f"pecopt:{record['method']}:v{record['format_version']}",
+        "adapter_sha256": sha,
+    }
+
+
 def _major_minor(version: str) -> str:
     return ".".join(str(version).split(".")[:2])
 
@@ -210,12 +310,13 @@ def check_record(record: dict, model) -> None:
     problems = []
     if record.get("format_version") not in KNOWN_FORMATS:
         problems.append(f"format_version {record.get('format_version')!r} (known: {sorted(KNOWN_FORMATS)})")
-    if record.get("method") != "gc_lora":
-        problems.append(f"method {record.get('method')!r} (known: 'gc_lora')")
+    method = record.get("method")
+    if method not in KNOWN_PATCHES:
+        problems.append(f"method {method!r} (known: {', '.join(map(repr, KNOWN_PATCHES))})")
     if record.get("encoder_class") != type(model).__name__:
         problems.append(f"encoder_class {record.get('encoder_class')!r}, but the backbone is {type(model).__name__}")
-    if record.get("patch") != WAVLM_PATCH_ID:
-        problems.append(f"patch {record.get('patch')!r} (known: {WAVLM_PATCH_ID!r})")
+    if method in KNOWN_PATCHES and record.get("patch") != KNOWN_PATCHES[method]:
+        problems.append(f"patch {record.get('patch')!r} (known: {KNOWN_PATCHES[method]!r})")
     if record.get("stem", False) and record.get("stem_patch") != WAVLM_STEM_PATCH_ID:
         problems.append(f"stem_patch {record.get('stem_patch')!r} (known: {WAVLM_STEM_PATCH_ID!r})")
     if _major_minor(record.get("transformers", "")) != _major_minor(transformers.__version__):
@@ -230,7 +331,7 @@ def check_record(record: dict, model) -> None:
 def attach_adapters(model, ckpt_dir) -> dict:
     """Rebuild a PE-CoPT checkpoint's adapters inside `model` (the backbone loaded from
     ckpt_dir with from_pretrained) and load their weights. Returns the record, with
-    `upstream_loader` ("pecopt:gc_lora:v<format>") and `adapter_sha256` added."""
+    `upstream_loader` ("pecopt:<method>:v<format>") and `adapter_sha256` added."""
     from safetensors.torch import load_file
     from transformers.models.wavlm.modeling_wavlm import WavLMAttention, WavLMModel
 
@@ -240,7 +341,9 @@ def attach_adapters(model, ckpt_dir) -> dict:
         return _attach_wav2vec2(model, ckpt_dir, record)
     check_record(record, model)
     if not isinstance(model, WavLMModel):  # encoder_class matched, so this is a renamed class
-        raise TypeError(f"GC-LoRA adapters load into WavLMModel only, not {type(model).__name__}")
+        raise TypeError(f"PE-CoPT adapters load into WavLMModel only, not {type(model).__name__}")
+    if record["method"] == "residual_adapter":
+        return _attach_residual_adapters(model, ckpt_dir, record)
 
     path = ckpt_dir / record["adapter_file"]
     sha = file_sha256(path)
