@@ -3,6 +3,16 @@
 Scores are only comparable within one protocol version. Every result records `protocol`
 and `slsb_version`.
 
+## v0.5.4 · unreleased
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.4 scores are comparable.
+
+- **Residual-adapter checkpoints of WavLM load** (`"method": "residual_adapter"`, patch
+  `wavlm-residual-adapter-forward-v1` in `pecopt.json`), with the adapter after each layer,
+  its attention or its feed-forward block, and optionally one on the CNN output. The same
+  format, patch, transformers, sha256, tensor-set and largest-weight checks apply.
+  v0.5.3 refuses such a checkpoint (unknown method) rather than scoring it wrongly.
+
 ## v0.5.3 · 2026-12-09
 
 Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.3 scores are comparable.

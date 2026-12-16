@@ -402,6 +402,58 @@ def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
             assert words in str(e)
 
 
+@pytest.mark.parametrize("cnn", [False, True])
+def test_residual_adapter_checkpoint_changes_every_probed_state(tmp_path, cnn):
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+    from transformers import WavLMConfig, WavLMModel
+
+    from slsb.upstream.pecopt import RESIDUAL_ADAPTER_PATCH_ID, attach_adapters, file_sha256
+
+    torch.manual_seed(0)
+    config = WavLMConfig(
+        hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64,
+        conv_dim=(32, 32), conv_stride=(5, 4), conv_kernel=(10, 8),
+        num_conv_pos_embeddings=16, num_conv_pos_embedding_groups=4,
+    )
+    WavLMModel(config).save_pretrained(tmp_path)
+    shapes = {
+        "norm.weight": (32,), "norm.bias": (32,), "down.weight": (4, 32), "down.bias": (4,),
+        "up.weight": (32, 4), "up.bias": (32,),
+    }
+    adapters = {
+        f"encoder.layers.{i}.residual_adapter.{name}": torch.randn(*shape) * 0.1
+        for i in range(2)
+        for name, shape in shapes.items()
+    }
+    if cnn:  # the CNN's adapter works on its 32 channels
+        adapters.update(
+            {f"feature_extractor.residual_adapter.{n}": torch.randn(*s) * 0.1 for n, s in shapes.items()}
+        )
+    save_file(adapters, tmp_path / "residual_adapter.safetensors")
+    record = {
+        "format_version": 1, "method": "residual_adapter", "encoder_class": "WavLMModel",
+        "patch": RESIDUAL_ADAPTER_PATCH_ID, "placement": "after_layer", "bottleneck_dim": 4,
+        "activation": "gelu", "layers": 2, "cnn": cnn, "adapter_file": "residual_adapter.safetensors",
+        "sha256": file_sha256(tmp_path / "residual_adapter.safetensors"),
+        "lora_b_abs_max": max(v.abs().max().item() for k, v in adapters.items() if ".up." in k),
+        "transformers": transformers.__version__,
+    }
+    (tmp_path / "pecopt.json").write_text(json.dumps(record))
+
+    stock = WavLMModel.from_pretrained(tmp_path).eval()
+    loaded = WavLMModel.from_pretrained(tmp_path).eval()
+    assert attach_adapters(loaded, tmp_path)["upstream_loader"] == "pecopt:residual_adapter:v1"
+    x = torch.randn(1, 4000)
+    with torch.no_grad():
+        ref = stock(x, output_hidden_states=True).hidden_states
+        got = loaded(x, output_hidden_states=True).hidden_states
+    assert torch.equal(ref[0], got[0]) is not cnn  # the CNN's adapter reaches the first state
+    for a, b in zip(ref[1:], got[1:]):
+        assert not torch.allclose(a, b)
+
+
 def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):
     log_results = _load_log_results()
     for name, loader, sha in (("a", "stock", None), ("b", "pecopt:gc_lora:v1", "ab12")):
