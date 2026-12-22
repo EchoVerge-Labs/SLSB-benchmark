@@ -473,3 +473,55 @@ def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):
     )
     summary, by_task = log_results.load_folders([tmp_path / "old", tmp_path / "a"])
     assert summary["upstream_loader"] == "stock" and set(by_task) == {"t_old", "t_a"}
+
+
+def test_wav2vec2_residual_adapter_checkpoint_changes_every_probed_layer_state(tmp_path):
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+    from transformers import Wav2Vec2Config, Wav2Vec2Model
+
+    from slsb.upstream.pecopt import WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID, attach_adapters, file_sha256
+
+    torch.manual_seed(0)
+    config = Wav2Vec2Config(
+        hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64,
+        conv_dim=(32, 32), conv_stride=(5, 4), conv_kernel=(10, 8), num_conv_pos_embeddings=16,
+        num_conv_pos_embedding_groups=4, do_stable_layer_norm=True, feat_extract_norm="layer",
+    )
+    Wav2Vec2Model(config).save_pretrained(tmp_path)
+    shapes = {
+        "norm.weight": (32,), "norm.bias": (32,), "down.weight": (4, 32), "down.bias": (4,),
+        "up.weight": (32, 4), "up.bias": (32,),
+    }
+    adapters = {
+        f"encoder.layers.{i}.residual_adapter.{name}": torch.randn(*shape) * 0.1
+        for i in range(2)
+        for name, shape in shapes.items()
+    }
+    save_file(adapters, tmp_path / "residual_adapter.safetensors")
+    record = {
+        "format_version": 1, "method": "residual_adapter", "encoder_class": "Wav2Vec2Model",
+        "patch": WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID, "placement": "after_layer", "bottleneck_dim": 4,
+        "activation": "gelu", "layers": 2, "cnn": False, "adapter_file": "residual_adapter.safetensors",
+        "sha256": file_sha256(tmp_path / "residual_adapter.safetensors"),
+        "lora_b_abs_max": max(v.abs().max().item() for k, v in adapters.items() if ".up." in k),
+        "transformers": transformers.__version__,
+    }
+    (tmp_path / "pecopt.json").write_text(json.dumps(record))
+
+    stock = Wav2Vec2Model.from_pretrained(tmp_path).eval()
+    loaded = Wav2Vec2Model.from_pretrained(tmp_path).eval()
+    assert attach_adapters(loaded, tmp_path)["upstream_loader"] == "pecopt:residual_adapter:v1"
+    x = torch.randn(1, 4000)
+    with torch.no_grad():
+        ref = stock(x, output_hidden_states=True).hidden_states
+        got = loaded(x, output_hidden_states=True).hidden_states
+    assert len(got) == 3 and torch.equal(ref[0], got[0])
+    for a, b in zip(ref[1:], got[1:]):
+        assert not torch.allclose(a, b)
+
+    for change in ({"placement": "after_ffn"}, {"cnn": True}, {"patch": "other"}):
+        (tmp_path / "pecopt.json").write_text(json.dumps({**record, **change}))
+        with pytest.raises(ValueError):
+            attach_adapters(Wav2Vec2Model.from_pretrained(tmp_path), tmp_path)
