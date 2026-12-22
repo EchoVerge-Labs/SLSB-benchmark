@@ -37,7 +37,8 @@ the encoder keeps the 2-D frame mask the branch needs.
 Residual adapters ("method": "residual_adapter", residual_adapter.safetensors; vendored from
 the pipeline's pecopt/residual_adapter.py) add h' = h + W_up(GELU(W_down(LN(h)))) to every
 layer's output, attention output or feed-forward output (the record's "placement"); with
-"cnn": true there is one more on the CNN feature encoder's output.
+"cnn": true there is one more on the CNN feature encoder's output. On a wav2vec 2.0 / XLS-R
+encoder (patch WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID) they are after_layer only, without a CNN one.
 """
 
 import functools
@@ -59,6 +60,7 @@ WAVLM_STEM_PATCH_ID = "wavlm-cnn-conv-weight-lora-v1"
 WAV2VEC2_PATCH_ID = "wav2vec2-out-proj-forward-hook-v1"
 WAV2VEC2_STEM_PATCH_ID = "wav2vec2-cnn-conv-weight-lora-v1"
 RESIDUAL_ADAPTER_PATCH_ID = "wavlm-residual-adapter-forward-v1"
+WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID = "wav2vec2-residual-adapter-forward-v1"
 # method -> the patch it was trained with (WavLMModel)
 KNOWN_PATCHES = {"gc_lora": WAVLM_PATCH_ID, "residual_adapter": RESIDUAL_ADAPTER_PATCH_ID}
 
@@ -232,6 +234,11 @@ def _attention_forward(self, *args, **kwargs):
     return self.residual_adapter(hidden_states), weights, position_bias
 
 
+# wav2vec 2.0's layers (both layer norm styles) return a tensor, not a tuple
+def _wav2vec2_layer_forward(self, *args, **kwargs):
+    return self.residual_adapter(type(self).forward(self, *args, **kwargs))
+
+
 def _ffn_forward(self, *args, **kwargs):
     return self.residual_adapter(type(self).forward(self, *args, **kwargs))
 
@@ -249,8 +256,9 @@ PLACEMENTS = {
 }
 
 
-def _attach_residual_adapters(model, ckpt_dir: Path, record: dict) -> dict:
-    """attach_adapters for "method": "residual_adapter" (record already checked)."""
+def _attach_residual_adapters(model, ckpt_dir: Path, record: dict, layer_override=None) -> dict:
+    """attach_adapters for "method": "residual_adapter" (record already checked).
+    layer_override replaces the placement's forward override (wav2vec 2.0's layers)."""
     from safetensors.torch import load_file
 
     placement = record.get("placement")
@@ -268,6 +276,7 @@ def _attach_residual_adapters(model, ckpt_dir: Path, record: dict) -> dict:
     if layers != record.get("layers"):
         raise ValueError(f"{PECOPT_FILE} records {record.get('layers')} adapted layers, the backbone has {layers}")
     child, override = PLACEMENTS[placement]
+    override = layer_override or override
     weight = next(model.parameters())
     for layer in model.encoder.layers:
         module = layer if child is None else getattr(layer, child)
@@ -410,12 +419,14 @@ def check_wav2vec2_record(record: dict, model) -> None:
     problems = []
     if record.get("format_version") not in KNOWN_FORMATS:
         problems.append(f"format_version {record.get('format_version')!r} (known: {sorted(KNOWN_FORMATS)})")
-    if record.get("method") != "gc_lora":
-        problems.append(f"method {record.get('method')!r} (known: 'gc_lora')")
+    method = record.get("method")
+    patches = {"gc_lora": WAV2VEC2_PATCH_ID, "residual_adapter": WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID}
+    if method not in patches:
+        problems.append(f"method {method!r} (known: {', '.join(map(repr, patches))})")
     if record.get("encoder_class") != type(model).__name__:
         problems.append(f"encoder_class {record.get('encoder_class')!r}, but the backbone is {type(model).__name__}")
-    if record.get("patch") != WAV2VEC2_PATCH_ID:
-        problems.append(f"patch {record.get('patch')!r} (known: {WAV2VEC2_PATCH_ID!r})")
+    if method in patches and record.get("patch") != patches[method]:
+        problems.append(f"patch {record.get('patch')!r} (known: {patches[method]!r})")
     if record.get("stem", False) and record.get("stem_patch") != WAV2VEC2_STEM_PATCH_ID:
         problems.append(f"stem_patch {record.get('stem_patch')!r} (known: {WAV2VEC2_STEM_PATCH_ID!r})")
     if _major_minor(record.get("transformers", "")) != _major_minor(transformers.__version__):
@@ -472,7 +483,7 @@ def _add_branch(attention, holder):
 
 def _attach_wav2vec2(model, ckpt_dir: Path, record: dict) -> dict:
     """attach_adapters for a Wav2Vec2Model: the same branches and checks, attached with the
-    pipeline's forward hooks (gc_lora_wav2vec2.py)."""
+    pipeline's forward hooks (gc_lora_wav2vec2.py); residual adapters with its forward override."""
     from safetensors.torch import load_file
     from transformers.models.wav2vec2.modeling_wav2vec2 import (
         Wav2Vec2Attention,
@@ -486,6 +497,14 @@ def _attach_wav2vec2(model, ckpt_dir: Path, record: dict) -> dict:
         raise TypeError(f"these GC-LoRA adapters load into Wav2Vec2Model only, not {type(model).__name__}")
     if not isinstance(model.encoder, (Wav2Vec2Encoder, Wav2Vec2EncoderStableLayerNorm)):
         raise TypeError(f"unknown wav2vec2 encoder {type(model.encoder).__name__}")
+
+    if record["method"] == "residual_adapter":
+        if record.get("placement") != "after_layer" or record.get("cnn", False):
+            raise ValueError(
+                f"{PECOPT_FILE}: wav2vec 2.0 residual adapters are after_layer without a CNN one, not "
+                f"placement {record.get('placement')!r}, cnn {record.get('cnn')!r}"
+            )
+        return _attach_residual_adapters(model, ckpt_dir, record, _wav2vec2_layer_forward)
 
     path = ckpt_dir / record["adapter_file"]
     sha = file_sha256(path)

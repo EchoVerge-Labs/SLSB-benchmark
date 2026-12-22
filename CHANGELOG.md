@@ -3,6 +3,17 @@
 Scores are only comparable within one protocol version. Every result records `protocol`
 and `slsb_version`.
 
+## v0.5.6 · unreleased
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.6 scores are comparable.
+
+- **Residual-adapter checkpoints of XLS-R / wav2vec 2.0 load** (`"method":
+  "residual_adapter"`, `"encoder_class": "Wav2Vec2Model"`, patch
+  `wav2vec2-residual-adapter-forward-v1` in `pecopt.json`): the adapter after each layer,
+  run inside the layer's own forward so every probed state includes it. Other placements and
+  a CNN adapter are refused. v0.5.4 refuses such a checkpoint rather than scoring it wrongly.
+  WavLM checkpoints load exactly as before.
+
 ## v0.5.4 · unreleased
 
 Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.4 scores are comparable.
