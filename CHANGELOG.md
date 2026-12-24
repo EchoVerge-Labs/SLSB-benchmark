@@ -3,6 +3,17 @@
 Scores are only comparable within one protocol version. Every result records `protocol`
 and `slsb_version`.
 
+## v0.5.7 · unreleased
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.7 scores are comparable.
+
+- **LoRA checkpoints of XLS-R / wav2vec 2.0 load** (`"method": "lora"`, `"encoder_class":
+  "Wav2Vec2Model"`, patch `wav2vec2-attention-lora-linear-v1` in `pecopt.json`): each recorded
+  attention projection (`q_proj`, `v_proj`) runs with W + (alpha/r)·(B A); transformers 5.17's
+  `Wav2Vec2Attention` calls its projections as modules, so no attention patch is needed and
+  every probed layer state includes the update. v0.5.6 refuses such a checkpoint rather than
+  scoring it wrongly. WavLM checkpoints load exactly as before.
+
 ## v0.5.6 · unreleased
 
 Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.6 scores are comparable.
