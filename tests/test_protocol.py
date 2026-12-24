@@ -388,7 +388,7 @@ def test_pecopt_record_check_refuses_what_it_cannot_reproduce():
     check_record({**good, "stem": True, "stem_patch": "wavlm-cnn-conv-weight-lora-v1"}, WavLMModel())
     for change, words in (
         ({"format_version": 2}, "format_version"),
-        ({"method": "lora"}, "method"),
+        ({"method": "lora"}, "patch"),  # a known method, but another patch
         ({"patch": "other"}, "patch"),
         ({"transformers": "4.57.1"}, "transformers"),
         ({"encoder_class": "Wav2Vec2Model"}, "encoder_class"),
@@ -452,6 +452,50 @@ def test_residual_adapter_checkpoint_changes_every_probed_state(tmp_path, cnn):
     assert torch.equal(ref[0], got[0]) is not cnn  # the CNN's adapter reaches the first state
     for a, b in zip(ref[1:], got[1:]):
         assert not torch.allclose(a, b)
+
+
+def test_lora_checkpoint_loads_as_the_merged_weights(tmp_path):
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+    from transformers import WavLMConfig, WavLMModel
+
+    from slsb.upstream.pecopt import LORA_PATCH_ID, attach_adapters, file_sha256
+
+    torch.manual_seed(0)
+    config = WavLMConfig(
+        hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64,
+        conv_dim=(32, 32), conv_stride=(5, 4), conv_kernel=(10, 8),
+        num_conv_pos_embeddings=16, num_conv_pos_embedding_groups=4,
+    )
+    WavLMModel(config).save_pretrained(tmp_path)
+    rank, alpha = 4, 8.0
+    adapters = {
+        f"encoder.layers.{i}.attention.{name}.{ab}": torch.randn(*shape) * 0.1
+        for i in range(2)
+        for name in ("q_proj", "v_proj")
+        for ab, shape in (("lora_A", (rank, 32)), ("lora_B", (32, rank)))
+    }
+    save_file(adapters, tmp_path / "lora.safetensors")
+    record = {
+        "format_version": 1, "method": "lora", "encoder_class": "WavLMModel", "patch": LORA_PATCH_ID,
+        "target_modules": ["q_proj", "v_proj"], "rank": rank, "alpha": alpha, "layers": 2,
+        "adapter_file": "lora.safetensors", "sha256": file_sha256(tmp_path / "lora.safetensors"),
+        "lora_b_abs_max": max(v.abs().max().item() for k, v in adapters.items() if k.endswith("lora_B")),
+        "transformers": transformers.__version__,
+    }
+    (tmp_path / "pecopt.json").write_text(json.dumps(record))
+
+    loaded = WavLMModel.from_pretrained(tmp_path).eval()
+    assert attach_adapters(loaded, tmp_path)["upstream_loader"] == "pecopt:lora:v1"
+    merged = WavLMModel.from_pretrained(tmp_path).eval()
+    with torch.no_grad():
+        for key, a in adapters.items():
+            if key.endswith("lora_A"):
+                stem = key.removesuffix(".lora_A")
+                merged.get_submodule(stem).weight += (alpha / rank) * adapters[f"{stem}.lora_B"] @ a
+        x = torch.randn(1, 4000)
+        torch.testing.assert_close(loaded(x).last_hidden_state, merged(x).last_hidden_state, atol=1e-5, rtol=1e-5)
 
 
 def test_log_results_refuses_results_from_different_upstream_loaders(tmp_path):

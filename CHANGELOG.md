@@ -14,6 +14,15 @@ Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.6 scores 
   a CNN adapter are refused. v0.5.4 refuses such a checkpoint rather than scoring it wrongly.
   WavLM checkpoints load exactly as before.
 
+## v0.5.5 · unreleased
+
+Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.5 scores are comparable.
+
+- **LoRA checkpoints of WavLM load** (`"method": "lora"`, patch `wavlm-mha-lora-proj-weights-v1`
+  in `pecopt.json`): each recorded attention projection runs with W + (alpha/r)·(B A). The same
+  format, patch, transformers, sha256, tensor-set and `lora_b_abs_max` checks apply.
+  v0.5.4 refuses such a checkpoint (unknown method) rather than scoring it wrongly.
+
 ## v0.5.4 · unreleased
 
 Tooling only; the protocol is unchanged (still v0.5), so v0.5.0–v0.5.4 scores are comparable.
