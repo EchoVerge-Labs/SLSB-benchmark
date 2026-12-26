@@ -39,6 +39,12 @@ the pipeline's pecopt/residual_adapter.py) add h' = h + W_up(GELU(W_down(LN(h)))
 layer's output, attention output or feed-forward output (the record's "placement"); with
 "cnn": true there is one more on the CNN feature encoder's output. On a wav2vec 2.0 / XLS-R
 encoder (patch WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID) they are after_layer only, without a CNN one.
+
+LoRA ("method": "lora", lora.safetensors; vendored from the pipeline's pecopt/lora.py) adds
+(alpha / r) * B A to the weight of each recorded attention projection ("target_modules").
+On a wav2vec 2.0 / XLS-R encoder (patch WAV2VEC2_LORA_PATCH_ID) Wav2Vec2Attention calls its
+projections as modules, so each recorded projection's own forward is replaced by
+F.linear(x, W + (alpha / r) * B A, b); no attention patch is needed.
 """
 
 import functools
@@ -61,8 +67,15 @@ WAV2VEC2_PATCH_ID = "wav2vec2-out-proj-forward-hook-v1"
 WAV2VEC2_STEM_PATCH_ID = "wav2vec2-cnn-conv-weight-lora-v1"
 RESIDUAL_ADAPTER_PATCH_ID = "wavlm-residual-adapter-forward-v1"
 WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID = "wav2vec2-residual-adapter-forward-v1"
+LORA_PATCH_ID = "wavlm-mha-lora-proj-weights-v1"
+WAV2VEC2_LORA_PATCH_ID = "wav2vec2-attention-lora-linear-v1"
 # method -> the patch it was trained with (WavLMModel)
-KNOWN_PATCHES = {"gc_lora": WAVLM_PATCH_ID, "residual_adapter": RESIDUAL_ADAPTER_PATCH_ID}
+KNOWN_PATCHES = {
+    "gc_lora": WAVLM_PATCH_ID,
+    "residual_adapter": RESIDUAL_ADAPTER_PATCH_ID,
+    "lora": LORA_PATCH_ID,
+}
+LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "out_proj")
 
 
 def is_pecopt_checkpoint(path) -> bool:
@@ -308,6 +321,107 @@ def _attach_residual_adapters(model, ckpt_dir: Path, record: dict, layer_overrid
     }
 
 
+def _lora_weight(projection):
+    if not hasattr(projection, "lora_A"):
+        return projection.weight
+    return projection.weight + (projection.lora_B @ projection.lora_A) * projection.lora_scaling
+
+
+def _lora_linear_forward(self, x):
+    """A projection's forward on a wav2vec 2.0 attention: the weight is W + (alpha / r) * B A."""
+    return F.linear(x, _lora_weight(self), self.bias)
+
+
+def _wavlm_self_attention_with_lora(self, hidden_states, attention_mask, gated_position_bias):
+    """WavLMAttention.torch_multi_head_self_attention (transformers 5.17.0) with each adapted
+    projection's weight replaced by W + (alpha / r) * B A."""
+    query = key = value = hidden_states.transpose(0, 1)
+    key_padding_mask = attention_mask.ne(1) if attention_mask is not None else None
+    attn_output, attn_weights = F.multi_head_attention_forward(
+        query,
+        key,
+        value,
+        self.embed_dim,
+        self.num_heads,
+        torch.empty([0]),
+        torch.cat((self.q_proj.bias, self.k_proj.bias, self.v_proj.bias)),
+        None,
+        None,
+        False,
+        self.dropout,
+        _lora_weight(self.out_proj),
+        self.out_proj.bias,
+        self.training,
+        key_padding_mask,
+        need_weights=True,
+        attn_mask=gated_position_bias,
+        use_separate_proj_weight=True,
+        q_proj_weight=_lora_weight(self.q_proj),
+        k_proj_weight=_lora_weight(self.k_proj),
+        v_proj_weight=_lora_weight(self.v_proj),
+    )
+    attn_output = attn_output.transpose(0, 1)
+    if attn_weights is not None:
+        attn_weights = attn_weights[:, None].broadcast_to(
+            attn_weights.shape[:1] + (self.num_heads,) + attn_weights.shape[1:]
+        )
+    return attn_output, attn_weights
+
+
+def _attach_lora(model, ckpt_dir: Path, record: dict, wav2vec2: bool = False) -> dict:
+    """attach_adapters for "method": "lora" (record already checked); wav2vec2: a
+    Wav2Vec2Model, whose attention needs no patch (its projections run as modules)."""
+    from safetensors.torch import load_file
+    from transformers.models.wav2vec2.modeling_wav2vec2 import Wav2Vec2Attention
+    from transformers.models.wavlm.modeling_wavlm import WavLMAttention
+
+    attention_class = Wav2Vec2Attention if wav2vec2 else WavLMAttention
+
+    targets = record.get("target_modules") or []
+    if not targets or any(name not in LORA_TARGETS for name in targets):
+        raise ValueError(f"{PECOPT_FILE} records unknown LoRA target_modules {targets}")
+    path = ckpt_dir / record["adapter_file"]
+    sha = file_sha256(path)
+    if sha != record["sha256"]:
+        raise ValueError(f"{path} is not the adapter file {PECOPT_FILE} records (sha256)")
+
+    layers = 0
+    for attention in model.modules():
+        if isinstance(attention, attention_class):
+            for name in targets:
+                projection = getattr(attention, name)
+                weight = projection.weight
+                projection.lora_A = nn.Parameter(weight.new_zeros(record["rank"], weight.shape[1]))
+                projection.lora_B = nn.Parameter(weight.new_zeros(weight.shape[0], record["rank"]))
+                projection.lora_scaling = record["alpha"] / record["rank"]
+                if wav2vec2:
+                    projection.forward = types.MethodType(_lora_linear_forward, projection)
+            if not wav2vec2:
+                attention.torch_multi_head_self_attention = types.MethodType(
+                    _wavlm_self_attention_with_lora, attention
+                )
+            layers += 1
+    if layers != record.get("layers"):
+        raise ValueError(f"{PECOPT_FILE} records {record.get('layers')} adapted layers, the backbone has {layers}")
+
+    tensors = load_file(path)
+    expected = {k for k in model.state_dict() if k.endswith((".lora_A", ".lora_B"))}
+    if tensors.keys() != expected:
+        raise ValueError(
+            f"{path} holds other adapters than this backbone: missing {sorted(expected - tensors.keys())[:3]}, "
+            f"unexpected {sorted(tensors.keys() - expected)[:3]}"
+        )
+    model.load_state_dict(tensors, strict=False)
+    b_max = max(p.abs().max().item() for n, p in model.named_parameters() if n.endswith(".lora_B"))
+    if b_max != record["lora_b_abs_max"]:  # tripwire: what is in the model is what was saved
+        raise RuntimeError(f"adapters after loading {path} differ from the saved ones")
+    return {
+        **record,
+        "upstream_loader": f"pecopt:{record['method']}:v{record['format_version']}",
+        "adapter_sha256": sha,
+    }
+
+
 def _major_minor(version: str) -> str:
     return ".".join(str(version).split(".")[:2])
 
@@ -353,6 +467,8 @@ def attach_adapters(model, ckpt_dir) -> dict:
         raise TypeError(f"PE-CoPT adapters load into WavLMModel only, not {type(model).__name__}")
     if record["method"] == "residual_adapter":
         return _attach_residual_adapters(model, ckpt_dir, record)
+    if record["method"] == "lora":
+        return _attach_lora(model, ckpt_dir, record)
 
     path = ckpt_dir / record["adapter_file"]
     sha = file_sha256(path)
@@ -420,7 +536,11 @@ def check_wav2vec2_record(record: dict, model) -> None:
     if record.get("format_version") not in KNOWN_FORMATS:
         problems.append(f"format_version {record.get('format_version')!r} (known: {sorted(KNOWN_FORMATS)})")
     method = record.get("method")
-    patches = {"gc_lora": WAV2VEC2_PATCH_ID, "residual_adapter": WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID}
+    patches = {
+        "gc_lora": WAV2VEC2_PATCH_ID,
+        "residual_adapter": WAV2VEC2_RESIDUAL_ADAPTER_PATCH_ID,
+        "lora": WAV2VEC2_LORA_PATCH_ID,
+    }
     if method not in patches:
         problems.append(f"method {method!r} (known: {', '.join(map(repr, patches))})")
     if record.get("encoder_class") != type(model).__name__:
@@ -505,6 +625,8 @@ def _attach_wav2vec2(model, ckpt_dir: Path, record: dict) -> dict:
                 f"placement {record.get('placement')!r}, cnn {record.get('cnn')!r}"
             )
         return _attach_residual_adapters(model, ckpt_dir, record, _wav2vec2_layer_forward)
+    if record["method"] == "lora":
+        return _attach_lora(model, ckpt_dir, record, wav2vec2=True)
 
     path = ckpt_dir / record["adapter_file"]
     sha = file_sha256(path)
